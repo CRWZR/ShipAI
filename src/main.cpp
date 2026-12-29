@@ -1,11 +1,15 @@
-// ShipAI, prototype 0.2
-// But : verifier que la DLL se charge, qu'elle entend les evenements du
-// vaisseau, et qu'elle sait jouer un son. Rien d'autre.
+// ShipAI, prototype 0.3
+// Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/ShipAI.
+// Le plugin en tire une au hasard, sans reprendre la derniere jouee.
+// Ajouter une replique = deposer un .wav dans le bon dossier, sans recompiler.
 
 #include "pch.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <random>
+#include <vector>
 
 // Lecteur WAV de Windows (winmm). Declare a la main pour ne pas inclure
 // windows.h, qui entre en conflit avec CommonLibSF.
@@ -17,7 +21,6 @@ namespace
 	constexpr unsigned long kSndNoDefault = 0x00000002;
 	constexpr unsigned long kSndFilename = 0x00020000;
 
-	// Dossier Data/SFSE/Plugins/ShipAI, calcule depuis l'emplacement de Starfield.exe
 	const std::filesystem::path& SoundFolder()
 	{
 		static const std::filesystem::path folder = [] {
@@ -29,38 +32,68 @@ namespace
 		return folder;
 	}
 
-	void Play(const wchar_t* a_file)
-	{
-		const auto      path = SoundFolder() / a_file;
-		std::error_code ec;
-		if (!std::filesystem::exists(path, ec)) {
-			REX::ERROR("Son introuvable : {}", path.filename().string());
-			return;
-		}
-		const auto ok = PlaySoundW(path.c_str(), nullptr, kSndAsync | kSndNoDefault | kSndFilename);
-		REX::INFO("Lecture de {} : {}", path.filename().string(), ok ? "OK" : "ECHEC");
-	}
-
-	// Empeche un son de se repeter si le jeu renvoie le meme evenement
-	class Cooldown
+	// Une situation : un dossier de .wav et un delai minimum entre deux repliques
+	class Situation
 	{
 	public:
-		bool Ready()
+		Situation(const char* a_folder, std::chrono::seconds a_delay) :
+			_folder(a_folder), _delay(a_delay)
+		{}
+
+		void Speak() noexcept
 		{
-			const std::scoped_lock lock{ _mutex };
-			const auto             now = std::chrono::steady_clock::now();
-			if (_started && now - _last < std::chrono::seconds(30)) {
-				return false;
+			// Une erreur de fichier ne doit jamais faire planter le jeu
+			try {
+				SpeakImpl();
+			} catch (...) {
+				REX::ERROR("{} : erreur pendant la lecture", _folder);
 			}
-			_started = true;
-			_last = now;
-			return true;
 		}
 
 	private:
+		void SpeakImpl()
+		{
+			const std::scoped_lock lock{ _mutex };
+
+			const auto now = std::chrono::steady_clock::now();
+			if (_played && now - _lastTime < _delay) {
+				REX::INFO("{} : ignore, trop proche de la derniere", _folder);
+				return;
+			}
+
+			std::vector<std::filesystem::path> files;
+			std::error_code                    ec;
+			for (std::filesystem::directory_iterator it{ SoundFolder() / _folder, ec }, end; !ec && it != end; it.increment(ec)) {
+				const auto ext = it->path().extension().wstring();
+				if (ext == L".wav" || ext == L".WAV") {
+					files.push_back(it->path());
+				}
+			}
+			if (files.empty()) {
+				REX::WARN("{} : aucun .wav dans ce dossier", _folder);
+				return;
+			}
+
+			if (files.size() > 1) {
+				std::erase(files, _lastFile);
+			}
+			std::uniform_int_distribution<std::size_t> pick{ 0, files.size() - 1 };
+			const auto                                 file = files[pick(_random)];
+
+			const auto ok = PlaySoundW(file.c_str(), nullptr, kSndAsync | kSndNoDefault | kSndFilename);
+			_played = true;
+			_lastTime = now;
+			_lastFile = file;
+			REX::INFO("{} : {} ({})", _folder, file.filename().string(), ok ? "OK" : "ECHEC");
+		}
+
+		const char*                           _folder;
+		std::chrono::seconds                  _delay;
 		std::mutex                            _mutex;
-		std::chrono::steady_clock::time_point _last{};
-		bool                                  _started{ false };
+		std::mt19937                          _random{ std::random_device{}() };
+		std::chrono::steady_clock::time_point _lastTime{};
+		std::filesystem::path                 _lastFile;
+		bool                                  _played{ false };
 	};
 
 	// Vrai si l'evenement concerne le vaisseau du joueur. On compare seulement
@@ -78,17 +111,19 @@ namespace
 		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::TakeOffEvent& a_event, RE::BSTEventSource<RE::Spaceship::TakeOffEvent>*) override
 		{
 			if (IsPlayerShip(a_event.ship.get())) {
-				REX::INFO("DECOLLAGE (mon vaisseau) : etat={}", a_event.state);
-				// 0 = debut du decollage, 1 = decollage termine
-				if (a_event.state == 0 && _cooldown.Ready()) {
-					Play(L"takeoff.wav");
+				REX::INFO("DECOLLAGE : etat={}", a_event.state);
+				if (a_event.state == 0) {
+					_start.Speak();
+				} else if (a_event.state == 1) {
+					_done.Speak();
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
 	private:
-		Cooldown _cooldown;
+		Situation _start{ "takeoff_start", std::chrono::seconds(30) };
+		Situation _done{ "takeoff_done", std::chrono::seconds(30) };
 	};
 
 	class GravJumpSink final : public RE::BSTEventSink<RE::Spaceship::GravJumpEvent>
@@ -97,46 +132,56 @@ namespace
 		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::GravJumpEvent& a_event, RE::BSTEventSource<RE::Spaceship::GravJumpEvent>*) override
 		{
 			if (IsPlayerShip(a_event.ship.get())) {
-				REX::INFO("SAUT (mon vaisseau) : etat={}", a_event.state);
-				if (_cooldown.Ready()) {
-					Play(L"gravjump.wav");
+				REX::INFO("SAUT : etat={}", a_event.state);
+				// 0 = demande, 1 = animation, 2 = arrive, 3 = echec.
+				// 0 arrive meme si le moteur n'est pas alimente : les repliques
+				// de jump_request parlent donc de preparation, pas de depart.
+				if (a_event.state == 0) {
+					_request.Speak();
+				} else if (a_event.state == 2) {
+					_arrive.Speak();
+				} else if (a_event.state == 3) {
+					_fail.Speak();
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
 	private:
-		Cooldown _cooldown;
+		Situation _request{ "jump_request", std::chrono::seconds(120) };
+		Situation _arrive{ "jump_arrive", std::chrono::seconds(20) };
+		Situation _fail{ "jump_fail", std::chrono::seconds(60) };
 	};
 
-	// CommonLibSF ne decrit pas le contenu de cet evenement. Hypothese a verifier :
-	// meme forme que le decollage (vaisseau, puis etat). On ne suit pas le pointeur.
+	// CommonLibSF ne decrit pas le contenu de cet evenement. Forme verifiee en jeu
+	// (1.16.244) : le vaisseau, puis l'etat (0 = debut, 1 = pose).
 	class LandingSink final : public RE::BSTEventSink<RE::Spaceship::LandingEvent>
 	{
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::LandingEvent& a_event, RE::BSTEventSource<RE::Spaceship::LandingEvent>*) override
 		{
-			struct Guess
+			struct Data
 			{
 				const void*   ship;
 				std::uint32_t state;
 			};
-			Guess guess{};
-			std::memcpy(&guess, reinterpret_cast<const void*>(std::addressof(a_event)), sizeof(guess.ship) + sizeof(guess.state));
+			Data data{};
+			std::memcpy(&data, reinterpret_cast<const void*>(std::addressof(a_event)), sizeof(data.ship) + sizeof(data.state));
 
-			if (IsPlayerShip(guess.ship)) {
-				REX::INFO("ATTERRISSAGE (mon vaisseau) : etat={}", guess.state);
-				if (_cooldown.Ready()) {
-					Play(L"startup.wav");
+			if (IsPlayerShip(data.ship)) {
+				REX::INFO("ATTERRISSAGE : etat={}", data.state);
+				if (data.state == 0) {
+					_start.Speak();
+				} else if (data.state == 1) {
+					_done.Speak();
 				}
-			} else {
-				REX::INFO("ATTERRISSAGE (autre vaisseau, ou forme inconnue)");
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
 	private:
-		Cooldown _cooldown;
+		Situation _start{ "landing_start", std::chrono::seconds(30) };
+		Situation _done{ "landing_done", std::chrono::seconds(30) };
 	};
 
 	template <class Event, class Sink>
@@ -157,7 +202,6 @@ namespace
 			Register<RE::Spaceship::TakeOffEvent, TakeOffSink>("decollage");
 			Register<RE::Spaceship::GravJumpEvent, GravJumpSink>("saut gravitationnel");
 			Register<RE::Spaceship::LandingEvent, LandingSink>("atterrissage");
-			Play(L"startup.wav");
 		}
 	}
 }
@@ -165,7 +209,7 @@ namespace
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse);
-	REX::INFO("ShipAI 0.2 chargee");
+	REX::INFO("ShipAI 0.3 chargee");
 
 	const auto messaging = SFSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {
