@@ -1,14 +1,17 @@
-// ShipAI, prototype 0.3
+// ShipAI, prototype 0.4
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/ShipAI.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
+// Avant de parler, elle attend que les PNJ autour du joueur se taisent.
 // Ajouter une replique = deposer un .wav dans le bon dossier, sans recompiler.
 
 #include "pch.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 // Lecteur WAV de Windows (winmm). Declare a la main pour ne pas inclure
@@ -39,6 +42,8 @@ namespace
 		Situation(const char* a_folder, std::chrono::seconds a_delay) :
 			_folder(a_folder), _delay(a_delay)
 		{}
+
+		[[nodiscard]] const char* Name() const noexcept { return _folder; }
 
 		void Speak() noexcept
 		{
@@ -96,6 +101,145 @@ namespace
 		bool                                  _played{ false };
 	};
 
+	using Clock = std::chrono::steady_clock;
+
+	// Dernier sous-titre affiche : couvre aussi les voix sans personnage a
+	// proximite (radio, autres vaisseaux), si les sous-titres sont actives.
+	class Subtitles final :
+		public RE::BSTEventSink<RE::ShowSubtitleEvent::Event>,
+		public RE::BSTEventSink<RE::HideSubtitleEvent::Event>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::ShowSubtitleEvent::Event&, RE::BSTEventSource<RE::ShowSubtitleEvent::Event>*) override
+		{
+			_shownAt = Clock::now().time_since_epoch().count();
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::HideSubtitleEvent::Event&, RE::BSTEventSource<RE::HideSubtitleEvent::Event>*) override
+		{
+			_shownAt = 0;
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+		// Un sous-titre jamais efface ne doit pas la rendre muette : 8 s maximum
+		[[nodiscard]] bool Visible() const
+		{
+			const auto shown = _shownAt.load();
+			return shown != 0 && Clock::now() - Clock::time_point{ Clock::duration{ shown } } < std::chrono::seconds(8);
+		}
+
+	private:
+		std::atomic<Clock::rep> _shownAt{ 0 };
+	};
+
+	Subtitles& GetSubtitles()
+	{
+		static Subtitles subtitles;
+		return subtitles;
+	}
+
+	// Renvoie ce qui l'empeche de parler, ou nullptr si la voie est libre.
+	// A appeler depuis le thread principal.
+	const char* WhoIsTalking()
+	{
+		if (GetSubtitles().Visible()) {
+			return "sous-titre affiche";
+		}
+
+		static const RE::BSFixedString dialogueMenu{ "DialogueMenu" };
+		if (const auto ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(dialogueMenu)) {
+			return "dialogue en cours";
+		}
+
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto lists = RE::ProcessLists::GetSingleton();
+		if (!player || !lists) {
+			return nullptr;
+		}
+		if (player->IsTalking()) {
+			return "le joueur parle";
+		}
+		for (const auto& handle : lists->highActorHandles) {
+			const auto actor = handle.get();
+			// Seulement les personnages du meme lieu : l'equipage a bord
+			if (actor && actor->parentCell == player->parentCell && actor->IsTalking()) {
+				return "un PNJ parle";
+			}
+		}
+		return nullptr;
+	}
+
+	// Garde la prochaine replique en attente jusqu'a ce que tout le monde se taise
+	class Director
+	{
+	public:
+		void Request(Situation& a_situation)
+		{
+			const std::scoped_lock lock{ _mutex };
+			_pending = &a_situation;
+			_requested = Clock::now();
+			_lastNoise = _requested;
+			_reason = nullptr;
+		}
+
+		// Appele a chaque image par SFSE, sur le thread principal
+		void Tick()
+		{
+			const auto now = Clock::now();
+			if (now < _nextCheck) {
+				return;
+			}
+			_nextCheck = now + std::chrono::milliseconds(150);
+
+			Situation* ready = nullptr;
+			{
+				const std::scoped_lock lock{ _mutex };
+				if (!_pending) {
+					return;
+				}
+				if (const auto reason = WhoIsTalking()) {
+					_lastNoise = now;
+					if (reason != _reason) {
+						_reason = reason;
+						REX::INFO("{} : attend ({})", _pending->Name(), reason);
+					}
+				}
+				if (now - _requested > kMaxWait) {
+					REX::INFO("{} : abandonne, trop tard", _pending->Name());
+					_pending = nullptr;
+					return;
+				}
+				if (now - _lastNoise >= kSilence) {
+					ready = std::exchange(_pending, nullptr);
+				}
+			}
+			if (ready) {
+				ready->Speak();
+			}
+		}
+
+	private:
+		// Silence exige avant de parler. Laisse aussi a l'equipage le temps de
+		// reagir en premier au meme evenement.
+		static constexpr auto kSilence = std::chrono::milliseconds(1200);
+		// Au-dela, la replique n'a plus de sens
+		static constexpr auto kMaxWait = std::chrono::seconds(14);
+
+		std::mutex        _mutex;
+		Situation*        _pending{ nullptr };
+		const char*       _reason{ nullptr };
+		Clock::time_point _requested{};
+		Clock::time_point _lastNoise{};
+		Clock::time_point _nextCheck{};
+	};
+
+	Director& GetDirector()
+	{
+		static Director director;
+		return director;
+	}
+
 	// Vrai si l'evenement concerne le vaisseau du joueur. On compare seulement
 	// les adresses, sans rien lire a l'interieur du vaisseau.
 	bool IsPlayerShip(const void* a_ship)
@@ -113,9 +257,9 @@ namespace
 			if (IsPlayerShip(a_event.ship.get())) {
 				REX::INFO("DECOLLAGE : etat={}", a_event.state);
 				if (a_event.state == 0) {
-					_start.Speak();
+					GetDirector().Request(_start);
 				} else if (a_event.state == 1) {
-					_done.Speak();
+					GetDirector().Request(_done);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -137,11 +281,11 @@ namespace
 				// 0 arrive meme si le moteur n'est pas alimente : les repliques
 				// de jump_request parlent donc de preparation, pas de depart.
 				if (a_event.state == 0) {
-					_request.Speak();
+					GetDirector().Request(_request);
 				} else if (a_event.state == 2) {
-					_arrive.Speak();
+					GetDirector().Request(_arrive);
 				} else if (a_event.state == 3) {
-					_fail.Speak();
+					GetDirector().Request(_fail);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -171,9 +315,9 @@ namespace
 			if (IsPlayerShip(data.ship)) {
 				REX::INFO("ATTERRISSAGE : etat={}", data.state);
 				if (data.state == 0) {
-					_start.Speak();
+					GetDirector().Request(_start);
 				} else if (data.state == 1) {
-					_done.Speak();
+					GetDirector().Request(_done);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -202,6 +346,20 @@ namespace
 			Register<RE::Spaceship::TakeOffEvent, TakeOffSink>("decollage");
 			Register<RE::Spaceship::GravJumpEvent, GravJumpSink>("saut gravitationnel");
 			Register<RE::Spaceship::LandingEvent, LandingSink>("atterrissage");
+
+			if (const auto show = RE::ShowSubtitleEvent::Event::GetEventSource()) {
+				show->RegisterSink(&GetSubtitles());
+			}
+			if (const auto hide = RE::HideSubtitleEvent::Event::GetEventSource()) {
+				hide->RegisterSink(&GetSubtitles());
+			}
+
+			if (const auto tasks = SFSE::GetTaskInterface()) {
+				tasks->AddPermanentTask([] { GetDirector().Tick(); });
+				REX::INFO("Attente des silences active");
+			} else {
+				REX::ERROR("Interface de taches SFSE introuvable");
+			}
 		}
 	}
 }
@@ -209,7 +367,7 @@ namespace
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse);
-	REX::INFO("ShipAI 0.3 chargee");
+	REX::INFO("ShipAI 0.4 chargee");
 
 	const auto messaging = SFSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {
