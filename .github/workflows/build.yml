@@ -1,0 +1,45 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get CommonLibSF
+        shell: bash
+        run: |
+          git clone --filter=blob:none https://github.com/libxse/commonlibsf.git lib/commonlibsf
+          git -C lib/commonlibsf checkout c5600e7816b89b6a6592394e23f8b2050c32fe7e
+          git -C lib/commonlibsf submodule update --init --recursive
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Build
+        run: |
+          xmake config -y --mode=releasedbg --toolchain=msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          xmake build -y -v ShipAI
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package
+        shell: bash
+        run: |
+          dll=$(find build -name ShipAI.dll | head -1)
+          test -n "$dll"
+          cp "$dll" dist/SFSE/Plugins/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShipAI
+          path: dist
+          if-no-files-found: error
