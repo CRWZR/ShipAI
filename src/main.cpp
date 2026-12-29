@@ -1,8 +1,11 @@
-// ShipAI, prototype 0.1
+// ShipAI, prototype 0.2
 // But : verifier que la DLL se charge, qu'elle entend les evenements du
 // vaisseau, et qu'elle sait jouer un son. Rien d'autre.
 
 #include "pch.h"
+
+#include <cstring>
+#include <memory>
 
 // Lecteur WAV de Windows (winmm). Declare a la main pour ne pas inclure
 // windows.h, qui entre en conflit avec CommonLibSF.
@@ -38,7 +41,7 @@ namespace
 		REX::INFO("Lecture de {} : {}", path.filename().string(), ok ? "OK" : "ECHEC");
 	}
 
-	// Le jeu peut envoyer plusieurs fois le meme evenement (debut, fin...)
+	// Empeche un son de se repeter si le jeu renvoie le meme evenement
 	class Cooldown
 	{
 	public:
@@ -46,7 +49,7 @@ namespace
 		{
 			const std::scoped_lock lock{ _mutex };
 			const auto             now = std::chrono::steady_clock::now();
-			if (_started && now - _last < std::chrono::seconds(10)) {
+			if (_started && now - _last < std::chrono::seconds(30)) {
 				return false;
 			}
 			_started = true;
@@ -60,16 +63,13 @@ namespace
 		bool                                  _started{ false };
 	};
 
-	void LogShip(const char* a_event, const RE::TESObjectREFR* a_ship, std::uint32_t a_state)
+	// Vrai si l'evenement concerne le vaisseau du joueur. On compare seulement
+	// les adresses, sans rien lire a l'interieur du vaisseau.
+	bool IsPlayerShip(const void* a_ship)
 	{
 		const auto player = RE::PlayerCharacter::GetSingleton();
 		const auto mine = player ? player->GetSpaceship() : nullptr;
-		REX::INFO("{} : etat={} vaisseau={:08X} vaisseau_du_joueur={:08X} le_mien={}",
-			a_event,
-			a_state,
-			a_ship ? a_ship->GetFormID() : 0,
-			mine ? mine->GetFormID() : 0,
-			(a_ship && a_ship == mine) ? "oui" : "non");
+		return mine && a_ship == static_cast<const void*>(mine);
 	}
 
 	class TakeOffSink final : public RE::BSTEventSink<RE::Spaceship::TakeOffEvent>
@@ -77,9 +77,12 @@ namespace
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::TakeOffEvent& a_event, RE::BSTEventSource<RE::Spaceship::TakeOffEvent>*) override
 		{
-			LogShip("DECOLLAGE", a_event.ship.get(), a_event.state);
-			if (_cooldown.Ready()) {
-				Play(L"takeoff.wav");
+			if (IsPlayerShip(a_event.ship.get())) {
+				REX::INFO("DECOLLAGE (mon vaisseau) : etat={}", a_event.state);
+				// 0 = debut du decollage, 1 = decollage termine
+				if (a_event.state == 0 && _cooldown.Ready()) {
+					Play(L"takeoff.wav");
+				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -93,9 +96,11 @@ namespace
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::GravJumpEvent& a_event, RE::BSTEventSource<RE::Spaceship::GravJumpEvent>*) override
 		{
-			LogShip("SAUT", a_event.ship.get(), a_event.state);
-			if (_cooldown.Ready()) {
-				Play(L"gravjump.wav");
+			if (IsPlayerShip(a_event.ship.get())) {
+				REX::INFO("SAUT (mon vaisseau) : etat={}", a_event.state);
+				if (_cooldown.Ready()) {
+					Play(L"gravjump.wav");
+				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -104,15 +109,34 @@ namespace
 		Cooldown _cooldown;
 	};
 
-	// Contenu de cet evenement inconnu : on note juste qu'il arrive, sans rien lire dedans.
+	// CommonLibSF ne decrit pas le contenu de cet evenement. Hypothese a verifier :
+	// meme forme que le decollage (vaisseau, puis etat). On ne suit pas le pointeur.
 	class LandingSink final : public RE::BSTEventSink<RE::Spaceship::LandingEvent>
 	{
 	public:
-		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::LandingEvent&, RE::BSTEventSource<RE::Spaceship::LandingEvent>*) override
+		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::LandingEvent& a_event, RE::BSTEventSource<RE::Spaceship::LandingEvent>*) override
 		{
-			REX::INFO("ATTERRISSAGE recu");
+			struct Guess
+			{
+				const void*   ship;
+				std::uint32_t state;
+			};
+			Guess guess{};
+			std::memcpy(&guess, reinterpret_cast<const void*>(std::addressof(a_event)), sizeof(guess.ship) + sizeof(guess.state));
+
+			if (IsPlayerShip(guess.ship)) {
+				REX::INFO("ATTERRISSAGE (mon vaisseau) : etat={}", guess.state);
+				if (_cooldown.Ready()) {
+					Play(L"startup.wav");
+				}
+			} else {
+				REX::INFO("ATTERRISSAGE (autre vaisseau, ou forme inconnue)");
+			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
+
+	private:
+		Cooldown _cooldown;
 	};
 
 	template <class Event, class Sink>
@@ -141,7 +165,7 @@ namespace
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse);
-	REX::INFO("ShipAI 0.1 chargee");
+	REX::INFO("ShipAI 0.2 chargee");
 
 	const auto messaging = SFSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {
