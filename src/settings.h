@@ -6,7 +6,7 @@
 namespace Settings
 {
 	inline constexpr int kMaxVolume = 150;
-	inline constexpr int kUsualVolume = 100;
+	inline constexpr int kUsualVolume = 70;
 
 	inline std::atomic<bool> enabled{ true };
 	inline std::atomic<int>  volume{ kUsualVolume };  // en pourcentage

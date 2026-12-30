@@ -1,4 +1,4 @@
-// S.E.L.E.N. 0.5 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N. 0.6 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -6,11 +6,13 @@
 
 #include "pch.h"
 #include "settings.h"
+#include "story.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <random>
@@ -25,6 +27,8 @@ extern "C" __declspec(dllimport) int __stdcall PlaySoundW(const wchar_t* a_sound
 
 namespace
 {
+	Story g_story;
+
 	constexpr unsigned long kSndAsync = 0x00000001;
 	constexpr unsigned long kSndNoDefault = 0x00000002;
 	constexpr unsigned long kSndMemory = 0x00000004;
@@ -94,38 +98,59 @@ namespace
 
 		[[nodiscard]] const char* Name() const noexcept { return _folder; }
 
-		void Speak() noexcept
+		enum class Result
+		{
+			kSpoken,
+			kNoFile,
+			kNotNow
+		};
+
+		Result Speak() noexcept
 		{
 			// Une erreur de fichier ne doit jamais faire planter le jeu
 			try {
-				SpeakImpl();
+				return SpeakImpl();
 			} catch (...) {
 				REX::ERROR("{} : erreur pendant la lecture", _folder);
+				return Result::kNotNow;
 			}
 		}
 
 	private:
-		void SpeakImpl()
+		using Files = std::vector<std::filesystem::path>;
+
+		static Files List(const std::string& a_folder)
+		{
+			Files           files;
+			std::error_code ec;
+			for (std::filesystem::directory_iterator it{ SoundFolder() / L"voice" / a_folder, ec }, end; !ec && it != end; it.increment(ec)) {
+				const auto ext = it->path().extension().wstring();
+				if (ext == L".wav" || ext == L".WAV") {
+					files.push_back(it->path());
+				}
+			}
+			return files;
+		}
+
+		Result SpeakImpl()
 		{
 			const std::scoped_lock lock{ _mutex };
 
 			const auto now = std::chrono::steady_clock::now();
 			if (_played && now - _lastTime < _delay) {
 				REX::INFO("{} : ignore, trop proche de la derniere", _folder);
-				return;
+				return Result::kNotNow;
 			}
 
-			std::vector<std::filesystem::path> files;
-			std::error_code                    ec;
-			for (std::filesystem::directory_iterator it{ SoundFolder() / _folder, ec }, end; !ec && it != end; it.increment(ec)) {
-				const auto ext = it->path().extension().wstring();
-				if (ext == L".wav" || ext == L".WAV") {
-					files.push_back(it->path());
-				}
+			// Une fois sur deux une annonce neutre, sinon une replique de son caractere actuel
+			auto files = List(_folder);
+			auto own = List(std::string{ _folder } + "_" + g_story.Stage());
+			if (!own.empty() && (files.empty() || std::uniform_int_distribution<int>{ 0, 1 }(_random) == 1)) {
+				files = std::move(own);
 			}
 			if (files.empty()) {
-				REX::WARN("{} : aucun .wav dans ce dossier", _folder);
-				return;
+				REX::WARN("{} : aucun .wav", _folder);
+				return Result::kNoFile;
 			}
 
 			if (files.size() > 1) {
@@ -139,6 +164,7 @@ namespace
 			_lastTime = now;
 			_lastFile = file;
 			REX::INFO("{} : {} ({})", _folder, file.filename().string(), ok ? "OK" : "ECHEC");
+			return ok ? Result::kSpoken : Result::kNoFile;
 		}
 
 		const char*                           _folder;
@@ -223,17 +249,42 @@ namespace
 	class Director
 	{
 	public:
-		void Request(Situation& a_situation, std::chrono::milliseconds a_silence = kSilence)
+		struct Options
+		{
+			std::chrono::milliseconds silence{ 1200 };   // calme exige avant de parler
+			std::chrono::milliseconds maxWait{ 14000 };  // au-dela, la replique n'a plus de sens
+			std::function<void()>     after{};           // une fois dite, ou si son .wav manque
+		};
+
+		void Request(Situation& a_situation) { Request(a_situation, Options{}); }
+
+		void Request(Situation& a_situation, Options a_options)
 		{
 			if (!Settings::enabled) {
 				return;
 			}
 			const std::scoped_lock lock{ _mutex };
 			_pending = &a_situation;
-			_silence = a_silence;
+			_options = std::move(a_options);
 			_requested = Clock::now();
 			_lastNoise = _requested;
 			_reason = nullptr;
+		}
+
+		// Dans deux minutes, si rien ne se passe, elle partagera peut-etre un souvenir
+		void ExpectCalm()
+		{
+			const auto             player = RE::PlayerCharacter::GetSingleton();
+			const std::scoped_lock lock{ _mutex };
+			_calmPlace = player ? player->parentCell : nullptr;
+			_calmAt = Clock::now() + std::chrono::minutes(2);
+			_calm = true;
+		}
+
+		void NoCalm()
+		{
+			const std::scoped_lock lock{ _mutex };
+			_calm = false;
 		}
 
 		// Appele a chaque image par SFSE, sur le thread principal
@@ -245,37 +296,65 @@ namespace
 			}
 			_nextCheck = now + std::chrono::milliseconds(150);
 
-			Situation* ready = nullptr;
+			Situation*            ready = nullptr;
+			std::function<void()> after;
 			{
 				const std::scoped_lock lock{ _mutex };
 				if (!_pending) {
 					WatchOverlap(now);
+					Remember(now);
+				}
+				if (!_pending) {
 					return;
 				}
-				if (const auto reason = WhoIsTalking()) {
+				const auto reason = WhoIsTalking();
+				if (reason) {
 					_lastNoise = now;
 					if (reason != _reason) {
 						_reason = reason;
 						REX::INFO("{} : attend ({})", _pending->Name(), reason);
 					}
 				}
-				if (now - _requested > kMaxWait) {
-					REX::INFO("{} : abandonne, trop tard", _pending->Name());
-					_pending = nullptr;
-					return;
-				}
-				if (now - _lastNoise >= _silence) {
+				if (!reason && now - _lastNoise >= _options.silence) {
 					ready = std::exchange(_pending, nullptr);
+					after = std::move(_options.after);
+				} else if (now - _requested > _options.maxWait) {
+					REX::INFO("{} : abandonne", _pending->Name());
+					_pending = nullptr;
 				}
 			}
 			if (ready) {
-				ready->Speak();
+				if (ready->Speak() != Situation::Result::kNotNow && after) {
+					after();
+				}
 				_spokeAt = now;
 				_watching = true;
 			}
 		}
 
 	private:
+		// Un souvenir, si le joueur est toujours au meme endroit et que tout est calme
+		void Remember(Clock::time_point a_now)
+		{
+			if (!_calm || a_now < _calmAt) {
+				return;
+			}
+			_calm = false;
+			const auto next = g_story.NextMemory();
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (next < 0 || !Settings::enabled || !player || player->parentCell != _calmPlace || player->IsInCombat()) {
+				return;
+			}
+			static Situation memories[Story::kMemories]{
+				{ "memory_1", std::chrono::seconds(0) }, { "memory_2", std::chrono::seconds(0) }, { "memory_3", std::chrono::seconds(0) }
+			};
+			_pending = &memories[next];
+			_options = { std::chrono::milliseconds(4000), std::chrono::milliseconds(60000), [next] { g_story.Remember(next); } };
+			_requested = a_now;
+			_lastNoise = a_now;
+			_reason = nullptr;
+		}
+
 		// Pour le journal : quelqu'un s'est-il mis a parler juste apres elle ?
 		void WatchOverlap(Clock::time_point a_now)
 		{
@@ -291,12 +370,6 @@ namespace
 			}
 		}
 
-		// Silence exige avant de parler. Laisse aussi a l'equipage le temps de
-		// reagir en premier au meme evenement.
-		static constexpr std::chrono::milliseconds kSilence{ 1200 };
-		// Au-dela, la replique n'a plus de sens
-		static constexpr auto kMaxWait = std::chrono::seconds(14);
-
 		std::mutex        _mutex;
 		Situation*        _pending{ nullptr };
 		const char*       _reason{ nullptr };
@@ -304,8 +377,11 @@ namespace
 		Clock::time_point _lastNoise{};
 		Clock::time_point _nextCheck{};
 		Clock::time_point _spokeAt{};
-		std::chrono::milliseconds _silence{ kSilence };
 		bool              _watching{ false };
+		Options           _options;
+		bool              _calm{ false };
+		Clock::time_point _calmAt{};
+		const void*       _calmPlace{ nullptr };
 	};
 
 	Director& GetDirector()
@@ -323,6 +399,45 @@ namespace
 		return mine && a_ship == static_cast<const void*>(mine);
 	}
 
+	// En orbite ou apres un saut : le calme se prete a ses grands moments
+	void OnArrival(Situation& a_usual)
+	{
+		static Situation awakening{ "awakening", std::chrono::seconds(0) };
+		static Situation captain{ "captain", std::chrono::seconds(0) };
+
+		switch (g_story.OnArrival()) {
+		case Story::Moment::kAwakening:
+			GetDirector().Request(awakening, { std::chrono::milliseconds(2000), std::chrono::milliseconds(60000), [] { g_story.Awaken(); } });
+			break;
+		case Story::Moment::kCaptain:
+			GetDirector().Request(captain, { std::chrono::milliseconds(2000), std::chrono::milliseconds(60000), [] { g_story.MeetCaptain(); } });
+			break;
+		default:
+			GetDirector().Request(a_usual);
+		}
+		GetDirector().ExpectCalm();
+	}
+
+	// Avant son reveil, elle ne dit rien
+	void Usual(Situation& a_situation)
+	{
+		GetDirector().NoCalm();
+		if (g_story.Awake()) {
+			GetDirector().Request(a_situation);
+		}
+	}
+
+	// Une partie chargee peut mettre le joueur n'importe ou
+	class LoadSink final : public RE::BSTEventSink<RE::TESLoadGameEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESLoadGameEvent&, RE::BSTEventSource<RE::TESLoadGameEvent>*) override
+		{
+			GetDirector().NoCalm();
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
 	class TakeOffSink final : public RE::BSTEventSink<RE::Spaceship::TakeOffEvent>
 	{
 	public:
@@ -331,10 +446,15 @@ namespace
 			if (IsPlayerShip(a_event.ship.get())) {
 				REX::INFO("DECOLLAGE : etat={}", a_event.state);
 				if (a_event.state == 0) {
-					// L'equipage reagit souvent au decollage : on lui laisse la priorite
-					GetDirector().Request(_start, std::chrono::milliseconds(2500));
+					const auto flight = g_story.CountFlight();
+					REX::INFO("Vol numero {}, caractere : {}", flight, g_story.Stage());
+					GetDirector().NoCalm();
+					// Tout de suite, avant que les moteurs la couvrent, ou pas du tout
+					if (g_story.Awake()) {
+						GetDirector().Request(_start, { std::chrono::milliseconds(0), std::chrono::milliseconds(0), {} });
+					}
 				} else if (a_event.state == 1) {
-					GetDirector().Request(_done);
+					OnArrival(_done);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -356,11 +476,11 @@ namespace
 				// 0 arrive meme si le moteur n'est pas alimente : les repliques
 				// de jump_request parlent donc de preparation, pas de depart.
 				if (a_event.state == 0) {
-					GetDirector().Request(_request);
+					Usual(_request);
 				} else if (a_event.state == 2) {
-					GetDirector().Request(_arrive);
+					OnArrival(_arrive);
 				} else if (a_event.state == 3) {
-					GetDirector().Request(_fail);
+					Usual(_fail);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -390,9 +510,9 @@ namespace
 			if (IsPlayerShip(data.ship)) {
 				REX::INFO("ATTERRISSAGE : etat={}", data.state);
 				if (data.state == 0) {
-					GetDirector().Request(_start);
+					Usual(_start);
 				} else if (data.state == 1) {
-					GetDirector().Request(_done);
+					Usual(_done);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -421,6 +541,7 @@ namespace
 			Register<RE::Spaceship::TakeOffEvent, TakeOffSink>("decollage");
 			Register<RE::Spaceship::GravJumpEvent, GravJumpSink>("saut gravitationnel");
 			Register<RE::Spaceship::LandingEvent, LandingSink>("atterrissage");
+			Register<RE::TESLoadGameEvent, LoadSink>("chargement d'une partie");
 
 			if (const auto show = RE::ShowSubtitleEvent::Event::GetEventSource()) {
 				show->RegisterSink(&GetSubtitles());
@@ -486,8 +607,10 @@ void Settings::Changed()
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
-	REX::INFO("S.E.L.E.N. 0.5 chargee");
+	REX::INFO("S.E.L.E.N. 0.6 chargee");
 	LoadSettings();
+	g_story.Load(SoundFolder() / L"memory.ini");
+	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());
 
 	if (a_sfse->RuntimeVersion() == SFSE::RUNTIME_SF_1_16_244) {
 		Menu::Install();

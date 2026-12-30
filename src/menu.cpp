@@ -93,10 +93,10 @@ namespace
 
 	void Lines(void* a_list)
 	{
-		Line(a_list, kVoice, 3, Word("Voice", "Voix"), Word("Whether SELEN speaks at all.", "Active ou coupe la voix de SELEN."), [](void* a_line) {
+		Line(a_list, kVoice, 3, Word("Voice", "Voix"), Word("Whether S.E.L.E.N. speaks at all.", "Active ou coupe la voix de S.E.L.E.N.."), [](void* a_line) {
 			Put(Data(Off(a_line, 0x2B0)), Settings::enabled.load());
 		});
-		Line(a_list, kVolume, 0, "Volume", Word("How loud SELEN speaks. 100% is the usual volume.", "Volume de la voix de SELEN. 100% est le volume normal."), [](void* a_line) {
+		Line(a_list, kVolume, 0, "Volume", Word("How loud S.E.L.E.N. speaks.", "Volume de la voix de S.E.L.E.N.."), [](void* a_line) {
 			void* const data = Data(Off(a_line, 0x128));
 			Put(data, static_cast<float>(Settings::volume) / static_cast<float>(Settings::kMaxVolume));
 			Put(Off(data, 0x20), VolumeText().c_str());
@@ -139,7 +139,7 @@ namespace
 			return;
 		}
 		if (Tried([&] {
-				Put(a_header, "SELEN");
+				Put(a_header, "S.E.L.E.N.");
 				Put(Off(a_header, 0x20), static_cast<std::uint32_t>(kPage));
 				Call(kAddHeader, a_list, a_header);
 			})) {
