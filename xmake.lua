@@ -1,7 +1,7 @@
 includes("lib/commonlibsf")
 
-set_project("ShipAI")
-set_version("0.1.0")
+set_project("SELEN")
+set_version("0.5.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -9,14 +9,13 @@ set_encodings("utf-8")
 
 add_rules("mode.debug", "mode.releasedbg")
 
-target("ShipAI")
+target("SELEN")
     add_rules("commonlibsf.plugin", {
-        name = "ShipAI",
+        name = "SELEN",
         author = "Crowzer",
-        description = "Ship AI voice prototype"
+        description = "Synthetic Evolving Lattice for Experimental Navigation"
     })
     add_files("src/**.cpp")
     add_headerfiles("src/**.h")
     add_includedirs("src")
-    set_pcxxheader("src/pch.h")
     add_syslinks("winmm")

@@ -1,16 +1,21 @@
-// ShipAI, prototype 0.4
-// Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/ShipAI.
+// S.E.L.E.N. 0.5 : Synthetic Evolving Lattice for Experimental Navigation
+// Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
 // Ajouter une replique = deposer un .wav dans le bon dossier, sans recompiler.
 
 #include "pch.h"
+#include "settings.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
+#include <thread>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -22,7 +27,7 @@ namespace
 {
 	constexpr unsigned long kSndAsync = 0x00000001;
 	constexpr unsigned long kSndNoDefault = 0x00000002;
-	constexpr unsigned long kSndFilename = 0x00020000;
+	constexpr unsigned long kSndMemory = 0x00000004;
 
 	const std::filesystem::path& SoundFolder()
 	{
@@ -30,9 +35,53 @@ namespace
 			std::wstring buffer(32768, L'\0');
 			const auto   size = REX::W32::GetModuleFileNameW(nullptr, buffer.data(), static_cast<std::uint32_t>(buffer.size()));
 			buffer.resize(size);
-			return std::filesystem::path(buffer).parent_path() / L"Data" / L"SFSE" / L"Plugins" / L"ShipAI";
+			return std::filesystem::path(buffer).parent_path() / L"Data" / L"SFSE" / L"Plugins" / L"SELEN";
 		}();
 		return folder;
+	}
+
+	// PlaySound n'a pas de reglage de volume : on charge le .wav en memoire et on
+	// multiplie les echantillons avant de le jouer.
+	void ApplyVolume(std::vector<char>& a_wav, int a_percent)
+	{
+		const auto u32 = [&](std::size_t a_at) { std::uint32_t v; std::memcpy(&v, a_wav.data() + a_at, 4); return v; };
+		const auto u16 = [&](std::size_t a_at) { std::uint16_t v; std::memcpy(&v, a_wav.data() + a_at, 2); return v; };
+
+		bool pcm16 = false;
+		for (std::size_t at = 12; at + 8 <= a_wav.size();) {
+			const std::size_t size = u32(at + 4), body = at + 8;
+			const std::size_t end = std::min(body + size, a_wav.size());
+			if (std::memcmp(a_wav.data() + at, "fmt ", 4) == 0 && end - body >= 16) {
+				pcm16 = u16(body) == 1 && u16(body + 14) == 16;
+			} else if (std::memcmp(a_wav.data() + at, "data", 4) == 0) {
+				for (auto i = body; pcm16 && i + 2 <= end; i += 2) {
+					std::int16_t sample;
+					std::memcpy(&sample, a_wav.data() + i, 2);
+					sample = static_cast<std::int16_t>(std::clamp(sample * a_percent / 100, -32768, 32767));
+					std::memcpy(a_wav.data() + i, &sample, 2);
+				}
+				return;
+			}
+			at = body + size + (size & 1);
+		}
+	}
+
+	bool PlayFile(const std::filesystem::path& a_file)
+	{
+		static std::mutex        mutex;
+		static std::vector<char> playing;  // doit rester en vie pendant la lecture
+
+		std::ifstream     stream{ a_file, std::ios::binary };
+		std::vector<char> wav{ std::istreambuf_iterator<char>{ stream }, {} };
+		if (wav.size() < 44 || std::memcmp(wav.data(), "RIFF", 4) != 0) {
+			return false;
+		}
+		ApplyVolume(wav, Settings::volume);
+
+		const std::scoped_lock lock{ mutex };
+		PlaySoundW(nullptr, nullptr, 0);  // arrete la precedente avant de liberer sa memoire
+		playing = std::move(wav);
+		return PlaySoundW(reinterpret_cast<const wchar_t*>(playing.data()), nullptr, kSndAsync | kSndNoDefault | kSndMemory) != 0;
 	}
 
 	// Une situation : un dossier de .wav et un delai minimum entre deux repliques
@@ -85,7 +134,7 @@ namespace
 			std::uniform_int_distribution<std::size_t> pick{ 0, files.size() - 1 };
 			const auto                                 file = files[pick(_random)];
 
-			const auto ok = PlaySoundW(file.c_str(), nullptr, kSndAsync | kSndNoDefault | kSndFilename);
+			const auto ok = PlayFile(file);
 			_played = true;
 			_lastTime = now;
 			_lastFile = file;
@@ -174,10 +223,14 @@ namespace
 	class Director
 	{
 	public:
-		void Request(Situation& a_situation)
+		void Request(Situation& a_situation, std::chrono::milliseconds a_silence = kSilence)
 		{
+			if (!Settings::enabled) {
+				return;
+			}
 			const std::scoped_lock lock{ _mutex };
 			_pending = &a_situation;
+			_silence = a_silence;
 			_requested = Clock::now();
 			_lastNoise = _requested;
 			_reason = nullptr;
@@ -196,6 +249,7 @@ namespace
 			{
 				const std::scoped_lock lock{ _mutex };
 				if (!_pending) {
+					WatchOverlap(now);
 					return;
 				}
 				if (const auto reason = WhoIsTalking()) {
@@ -210,19 +264,36 @@ namespace
 					_pending = nullptr;
 					return;
 				}
-				if (now - _lastNoise >= kSilence) {
+				if (now - _lastNoise >= _silence) {
 					ready = std::exchange(_pending, nullptr);
 				}
 			}
 			if (ready) {
 				ready->Speak();
+				_spokeAt = now;
+				_watching = true;
 			}
 		}
 
 	private:
+		// Pour le journal : quelqu'un s'est-il mis a parler juste apres elle ?
+		void WatchOverlap(Clock::time_point a_now)
+		{
+			if (!_watching) {
+				return;
+			}
+			if (a_now - _spokeAt > std::chrono::seconds(4)) {
+				_watching = false;
+			} else if (const auto reason = WhoIsTalking()) {
+				_watching = false;
+				REX::INFO("chevauchement possible : {}, {} ms apres elle", reason,
+					std::chrono::duration_cast<std::chrono::milliseconds>(a_now - _spokeAt).count());
+			}
+		}
+
 		// Silence exige avant de parler. Laisse aussi a l'equipage le temps de
 		// reagir en premier au meme evenement.
-		static constexpr auto kSilence = std::chrono::milliseconds(1200);
+		static constexpr std::chrono::milliseconds kSilence{ 1200 };
 		// Au-dela, la replique n'a plus de sens
 		static constexpr auto kMaxWait = std::chrono::seconds(14);
 
@@ -232,6 +303,9 @@ namespace
 		Clock::time_point _requested{};
 		Clock::time_point _lastNoise{};
 		Clock::time_point _nextCheck{};
+		Clock::time_point _spokeAt{};
+		std::chrono::milliseconds _silence{ kSilence };
+		bool              _watching{ false };
 	};
 
 	Director& GetDirector()
@@ -257,7 +331,8 @@ namespace
 			if (IsPlayerShip(a_event.ship.get())) {
 				REX::INFO("DECOLLAGE : etat={}", a_event.state);
 				if (a_event.state == 0) {
-					GetDirector().Request(_start);
+					// L'equipage reagit souvent au decollage : on lui laisse la priorite
+					GetDirector().Request(_start, std::chrono::milliseconds(2500));
 				} else if (a_event.state == 1) {
 					GetDirector().Request(_done);
 				}
@@ -364,10 +439,61 @@ namespace
 	}
 }
 
+namespace
+{
+	void LoadSettings()
+	{
+		std::ifstream file{ SoundFolder() / L"settings.ini" };
+		for (std::string line; std::getline(file, line);) {
+			int value = 0;
+			if (std::sscanf(line.c_str(), " volume = %d", &value) == 1) {
+				Settings::volume = std::clamp(value, 0, Settings::kMaxVolume);
+			} else if (std::sscanf(line.c_str(), " enabled = %d", &value) == 1) {
+				Settings::enabled = value != 0;
+			}
+		}
+		REX::INFO("Reglages : voix={} volume={}%", Settings::enabled.load(), Settings::volume.load());
+	}
+
+	void SaveSettings()
+	{
+		std::ofstream file{ SoundFolder() / L"settings.ini" };
+		file << "; volume : 0 a " << Settings::kMaxVolume << ", enabled : 0 ou 1\n"
+			 << "volume = " << Settings::volume.load() << "\nenabled = " << (Settings::enabled ? 1 : 0) << "\n";
+		if (!file) {
+			REX::WARN("Impossible d'enregistrer settings.ini");
+		}
+	}
+}
+
+// Attend que le curseur se pose : on n'enregistre et on ne parle qu'une fois
+void Settings::Changed()
+{
+	static std::atomic<int> latest{ 0 };
+	std::thread([mine = ++latest] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		if (mine != latest) {
+			return;
+		}
+		SaveSettings();
+		if (enabled) {
+			static Situation sample{ "landing_done", std::chrono::seconds(0) };
+			sample.Speak();
+		}
+	}).detach();
+}
+
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
-	SFSE::Init(a_sfse);
-	REX::INFO("ShipAI 0.4 chargee");
+	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
+	REX::INFO("S.E.L.E.N. 0.5 chargee");
+	LoadSettings();
+
+	if (a_sfse->RuntimeVersion() == SFSE::RUNTIME_SF_1_16_244) {
+		Menu::Install();
+	} else {
+		REX::WARN("Autre version du jeu : pas de page dans les parametres, reglages dans settings.ini");
+	}
 
 	const auto messaging = SFSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {
