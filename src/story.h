@@ -35,9 +35,11 @@ public:
 			Read(line, " memories = %d", _memories);
 			Read(line, " adaptation_from = %d", _adaptationFrom);
 			Read(line, " crew_from = %d", _crewFrom);
+			Read(line, " wake_after = %d", _wakeAfter);
 		}
 		_flights = std::max(_flights, 0);
 		_memories = std::clamp(_memories, 0, kMemories);
+		_wakeAfter = std::clamp(_wakeAfter, 0, 60);
 	}
 
 	int CountFlight()
@@ -58,6 +60,13 @@ public:
 	{
 		const std::scoped_lock lock{ _mutex };
 		return _awake != 0;
+	}
+
+	// Secondes entre l'allumage des moteurs et son reveil
+	[[nodiscard]] int WakeAfter() const
+	{
+		const std::scoped_lock lock{ _mutex };
+		return _wakeAfter;
 	}
 
 	[[nodiscard]] const char* Stage() const
@@ -109,7 +118,8 @@ private:
 		std::ofstream file{ _file };
 		file << "; Memoire de S.E.L.E.N. A modifier jeu ferme. Supprimer ce fichier la fait repartir de zero.\n"
 			 << "flights = " << _flights << "\nawake = " << _awake << "\ncaptain = " << _captain << "\nmemories = " << _memories
-			 << "\n\n; Vols a partir desquels elle change\nadaptation_from = " << _adaptationFrom << "\ncrew_from = " << _crewFrom << "\n";
+			 << "\n\n; Vols a partir desquels elle change\nadaptation_from = " << _adaptationFrom << "\ncrew_from = " << _crewFrom
+			 << "\n\n; Secondes entre l'allumage des moteurs et son reveil\nwake_after = " << _wakeAfter << "\n";
 	}
 
 	mutable std::mutex    _mutex;
@@ -120,4 +130,5 @@ private:
 	int                   _memories{ 0 };
 	int                   _adaptationFrom{ 11 };
 	int                   _crewFrom{ 31 };
+	int                   _wakeAfter{ 10 };
 };

@@ -1,4 +1,4 @@
-# S.E.L.E.N.
+# S.E.L.E.N
 
 **Synthetic Evolving Lattice for Experimental Navigation**
 

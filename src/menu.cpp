@@ -93,10 +93,10 @@ namespace
 
 	void Lines(void* a_list)
 	{
-		Line(a_list, kVoice, 3, Word("Voice", "Voix"), Word("Whether S.E.L.E.N. speaks at all.", "Active ou coupe la voix de S.E.L.E.N.."), [](void* a_line) {
+		Line(a_list, kVoice, 3, Word("Voice", "Voix"), Word("Whether S.E.L.E.N speaks at all.", "Active ou coupe la voix de S.E.L.E.N."), [](void* a_line) {
 			Put(Data(Off(a_line, 0x2B0)), Settings::enabled.load());
 		});
-		Line(a_list, kVolume, 0, "Volume", Word("How loud S.E.L.E.N. speaks.", "Volume de la voix de S.E.L.E.N.."), [](void* a_line) {
+		Line(a_list, kVolume, 0, "Volume", Word("How loud S.E.L.E.N speaks.", "Volume de la voix de S.E.L.E.N."), [](void* a_line) {
 			void* const data = Data(Off(a_line, 0x128));
 			Put(data, static_cast<float>(Settings::volume) / static_cast<float>(Settings::kMaxVolume));
 			Put(Off(data, 0x20), VolumeText().c_str());
@@ -135,11 +135,10 @@ namespace
 		const auto number = *reinterpret_cast<const std::uint32_t*>(Off(a_header, 0x20 + 0x18));
 		reinterpret_cast<decltype(&HeaderHook)>(g_header)(a_list, a_header);
 		if (g_broken || number > kLastGamePage) {
-			REX::INFO("Menu Parametres : page {} laissee telle quelle", number);
 			return;
 		}
 		if (Tried([&] {
-				Put(a_header, "S.E.L.E.N.");
+				Put(a_header, "S.E.L.E.N");
 				Put(Off(a_header, 0x20), static_cast<std::uint32_t>(kPage));
 				Call(kAddHeader, a_list, a_header);
 			})) {

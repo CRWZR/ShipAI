@@ -1,4 +1,4 @@
-// S.E.L.E.N. 0.6 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N 0.6.1 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -254,6 +254,7 @@ namespace
 			std::chrono::milliseconds silence{ 1200 };   // calme exige avant de parler
 			std::chrono::milliseconds maxWait{ 14000 };  // au-dela, la replique n'a plus de sens
 			std::function<void()>     after{};           // une fois dite, ou si son .wav manque
+			std::chrono::milliseconds notBefore{ 0 };    // delai minimum apres la demande
 		};
 
 		void Request(Situation& a_situation) { Request(a_situation, Options{}); }
@@ -269,6 +270,20 @@ namespace
 			_requested = Clock::now();
 			_lastNoise = _requested;
 			_reason = nullptr;
+		}
+
+		[[nodiscard]] bool IsPending(const Situation& a_situation)
+		{
+			const std::scoped_lock lock{ _mutex };
+			return _pending == &a_situation;
+		}
+
+		// Partie chargee : ce qu'elle allait dire ne vaut plus
+		void Forget()
+		{
+			const std::scoped_lock lock{ _mutex };
+			_pending = nullptr;
+			_calm = false;
 		}
 
 		// Dans deux minutes, si rien ne se passe, elle partagera peut-etre un souvenir
@@ -315,7 +330,7 @@ namespace
 						REX::INFO("{} : attend ({})", _pending->Name(), reason);
 					}
 				}
-				if (!reason && now - _lastNoise >= _options.silence) {
+				if (!reason && now - _requested >= _options.notBefore && now - _lastNoise >= _options.silence) {
 					ready = std::exchange(_pending, nullptr);
 					after = std::move(_options.after);
 				} else if (now - _requested > _options.maxWait) {
@@ -349,7 +364,7 @@ namespace
 				{ "memory_1", std::chrono::seconds(0) }, { "memory_2", std::chrono::seconds(0) }, { "memory_3", std::chrono::seconds(0) }
 			};
 			_pending = &memories[next];
-			_options = { std::chrono::milliseconds(4000), std::chrono::milliseconds(60000), [next] { g_story.Remember(next); } };
+			_options = { std::chrono::milliseconds(4000), std::chrono::milliseconds(60000), [next] { g_story.Remember(next); }, {} };
 			_requested = a_now;
 			_lastNoise = a_now;
 			_reason = nullptr;
@@ -399,18 +414,43 @@ namespace
 		return mine && a_ship == static_cast<const void*>(mine);
 	}
 
+	Situation& Awakening()
+	{
+		static Situation awakening{ "awakening", std::chrono::seconds(0) };
+		return awakening;
+	}
+
+	std::atomic<Clock::rep> g_awokeAt{ 0 };
+
+	void WakeUp(std::chrono::seconds a_notBefore)
+	{
+		GetDirector().Request(Awakening(), { std::chrono::milliseconds(300), std::chrono::milliseconds(60000), [] {
+												g_awokeAt = Clock::now().time_since_epoch().count();
+												g_story.Awaken();
+											},
+											   a_notBefore });
+	}
+
 	// En orbite ou apres un saut : le calme se prete a ses grands moments
 	void OnArrival(Situation& a_usual)
 	{
-		static Situation awakening{ "awakening", std::chrono::seconds(0) };
+		// Elle vient de se reveiller pendant la montee : on ne lui coupe pas la parole
+		if (const auto awoke = g_awokeAt.load(); awoke != 0 && Clock::now() - Clock::time_point{ Clock::duration{ awoke } } < std::chrono::seconds(30)) {
+			GetDirector().ExpectCalm();
+			return;
+		}
+
 		static Situation captain{ "captain", std::chrono::seconds(0) };
 
 		switch (g_story.OnArrival()) {
 		case Story::Moment::kAwakening:
-			GetDirector().Request(awakening, { std::chrono::milliseconds(2000), std::chrono::milliseconds(60000), [] { g_story.Awaken(); } });
+			// Normalement deja prevu depuis l'allumage des moteurs
+			if (!GetDirector().IsPending(Awakening())) {
+				WakeUp(std::chrono::seconds(0));
+			}
 			break;
 		case Story::Moment::kCaptain:
-			GetDirector().Request(captain, { std::chrono::milliseconds(2000), std::chrono::milliseconds(60000), [] { g_story.MeetCaptain(); } });
+			GetDirector().Request(captain, { std::chrono::milliseconds(2000), std::chrono::milliseconds(60000), [] { g_story.MeetCaptain(); }, {} });
 			break;
 		default:
 			GetDirector().Request(a_usual);
@@ -433,7 +473,7 @@ namespace
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESLoadGameEvent&, RE::BSTEventSource<RE::TESLoadGameEvent>*) override
 		{
-			GetDirector().NoCalm();
+			GetDirector().Forget();
 			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
@@ -451,7 +491,9 @@ namespace
 					GetDirector().NoCalm();
 					// Tout de suite, avant que les moteurs la couvrent, ou pas du tout
 					if (g_story.Awake()) {
-						GetDirector().Request(_start, { std::chrono::milliseconds(0), std::chrono::milliseconds(0), {} });
+						GetDirector().Request(_start, { std::chrono::milliseconds(0), std::chrono::milliseconds(0), {}, {} });
+					} else {
+						WakeUp(std::chrono::seconds(g_story.WakeAfter()));
 					}
 				} else if (a_event.state == 1) {
 					OnArrival(_done);
@@ -607,7 +649,7 @@ void Settings::Changed()
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
-	REX::INFO("S.E.L.E.N. 0.6 chargee");
+	REX::INFO("S.E.L.E.N 0.6.1 chargee");
 	LoadSettings();
 	g_story.Load(SoundFolder() / L"memory.ini");
 	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());
