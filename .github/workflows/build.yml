@@ -1,4 +1,4 @@
-name: build
+name: SELEN01
 
 on:
   push:
@@ -28,18 +28,19 @@ jobs:
         run: |
           xmake config -y --mode=releasedbg --toolchain=msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          xmake build -y -v ShipAI
+          xmake build -y -v SELEN
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Package
         shell: bash
         run: |
-          dll=$(find build -name ShipAI.dll | head -1)
+          dll=$(find build -name SELEN.dll | head -1)
           test -n "$dll"
-          cp "$dll" dist/SFSE/Plugins/
+          mkdir -p sortie
+          cp "$dll" sortie/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ShipAI
-          path: dist
+          name: SELEN
+          path: sortie
           if-no-files-found: error
