@@ -1,4 +1,4 @@
-// S.E.L.E.N 0.6.1 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N 0.7 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -223,8 +223,14 @@ namespace
 		}
 
 		static const RE::BSFixedString dialogueMenu{ "DialogueMenu" };
-		if (const auto ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(dialogueMenu)) {
-			return "dialogue en cours";
+		static const RE::BSFixedString loadingMenu{ "LoadingMenu" };
+		if (const auto ui = RE::UI::GetSingleton()) {
+			if (ui->IsMenuOpen(dialogueMenu)) {
+				return "dialogue en cours";
+			}
+			if (ui->IsMenuOpen(loadingMenu)) {
+				return "ecran de chargement";
+			}
 		}
 
 		const auto player = RE::PlayerCharacter::GetSingleton();
@@ -414,21 +420,29 @@ namespace
 		return mine && a_ship == static_cast<const void*>(mine);
 	}
 
-	Situation& Awakening()
-	{
-		static Situation awakening{ "awakening", std::chrono::seconds(0) };
-		return awakening;
-	}
-
 	std::atomic<Clock::rep> g_awokeAt{ 0 };
 
-	void WakeUp(std::chrono::seconds a_notBefore)
+	void HasAwoken()
 	{
-		GetDirector().Request(Awakening(), { std::chrono::milliseconds(300), std::chrono::milliseconds(60000), [] {
-												g_awokeAt = Clock::now().time_since_epoch().count();
-												g_story.Awaken();
-											},
-											   a_notBefore });
+		g_awokeAt = Clock::now().time_since_epoch().count();
+		g_story.Awaken();
+	}
+
+	Situation& AwakeningEnd()
+	{
+		static Situation end{ "awakening_2", std::chrono::seconds(0) };
+		return end;
+	}
+
+	// Son reveil encadre le vacarme des moteurs, qui va de 5 a 11 secondes environ :
+	// quelques mots des l'appui, la suite quand le calme revient.
+	void WakeUpAtTakeOff()
+	{
+		static Situation start{ "awakening_1", std::chrono::seconds(0) };
+		GetDirector().Request(start, { std::chrono::milliseconds(0), std::chrono::milliseconds(1500), [] {
+										  GetDirector().Request(AwakeningEnd(), { std::chrono::milliseconds(300), std::chrono::milliseconds(60000), &HasAwoken, std::chrono::seconds(g_story.AwakeningPause()) });
+									  },
+										 {} });
 	}
 
 	// En orbite ou apres un saut : le calme se prete a ses grands moments
@@ -444,9 +458,10 @@ namespace
 
 		switch (g_story.OnArrival()) {
 		case Story::Moment::kAwakening:
-			// Normalement deja prevu depuis l'allumage des moteurs
-			if (!GetDirector().IsPending(Awakening())) {
-				WakeUp(std::chrono::seconds(0));
+			// La suite est deja prevue, sinon quelqu'un parlait au decollage : tout d'un bloc
+			if (!GetDirector().IsPending(AwakeningEnd())) {
+				static Situation whole{ "awakening", std::chrono::seconds(0) };
+				GetDirector().Request(whole, { std::chrono::milliseconds(1200), std::chrono::milliseconds(60000), &HasAwoken, {} });
 			}
 			break;
 		case Story::Moment::kCaptain:
@@ -493,7 +508,7 @@ namespace
 					if (g_story.Awake()) {
 						GetDirector().Request(_start, { std::chrono::milliseconds(0), std::chrono::milliseconds(0), {}, {} });
 					} else {
-						WakeUp(std::chrono::seconds(g_story.WakeAfter()));
+						WakeUpAtTakeOff();
 					}
 				} else if (a_event.state == 1) {
 					OnArrival(_done);
@@ -649,7 +664,7 @@ void Settings::Changed()
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
-	REX::INFO("S.E.L.E.N 0.6.1 chargee");
+	REX::INFO("S.E.L.E.N 0.7 chargee");
 	LoadSettings();
 	g_story.Load(SoundFolder() / L"memory.ini");
 	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());
