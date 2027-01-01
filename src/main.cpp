@@ -1,4 +1,4 @@
-// S.E.L.E.N 0.8 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N 0.8.1 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -595,56 +595,66 @@ namespace
 		Situation _done{ "landing_done", std::chrono::seconds(30) };
 	};
 
-	// Appele a chaque image sur le thread principal : le vaisseau s'est-il amarre ?
-	void WatchDocking()
+	// CommonLibSF ne decrit pas le contenu de cet evenement : voir dock.h
+	class DockSink final :
+		public RE::BSTEventSink<RE::Spaceship::DockEvent>,
+		public RE::BSTEventSink<RE::TESLoadGameEvent>
 	{
-		static DockWatch         watch;
-		static Clock::time_point nextCheck{};
-		static Situation         docked{ "dock_done", std::chrono::seconds(30) };
-		static Situation         undocked{ "undock_done", std::chrono::seconds(30) };
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::DockEvent& a_event, RE::BSTEventSource<RE::Spaceship::DockEvent>*) override
+		{
+			struct Data
+			{
+				const void*   ship;
+				const void*   parent;
+				std::uint64_t state;
+			};
+			Data data{};
+			std::memcpy(&data, reinterpret_cast<const void*>(std::addressof(a_event)), sizeof(data));
 
-		const auto now = Clock::now();
-		if (now < nextCheck) {
-			return;
+			if (IsPlayerShip(data.ship)) {
+				REX::INFO("AMARRAGE : etat={:X}", data.state);
+				DockWatch::Change change;
+				{
+					const std::scoped_lock lock{ _mutex };
+					change = _watch.Update(data.state, Clock::now());
+				}
+				if (change == DockWatch::Change::kDocked) {
+					Announce(_docked);
+				} else if (change == DockWatch::Change::kUndocked) {
+					Announce(_undocked);
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
 		}
-		nextCheck = now + std::chrono::milliseconds(150);
 
-		static const RE::BSFixedString loadingMenu{ "LoadingMenu" };
-		const auto                     ui = RE::UI::GetSingleton();
-		const auto                     player = RE::PlayerCharacter::GetSingleton();
-		const bool                     loading = !ui || ui->IsMenuOpen(loadingMenu);
-		const auto                     ship = player && !loading ? player->GetSpaceship() : nullptr;
-
-		const auto change = watch.Update(ship, ship && ship->IsSpaceshipDocked(), loading);
-		if (change == DockWatch::Change::kNone) {
-			return;
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESLoadGameEvent&, RE::BSTEventSource<RE::TESLoadGameEvent>*) override
+		{
+			const std::scoped_lock lock{ _mutex };
+			_watch.Forget();
+			return RE::BSEventNotifyControl::kContinue;
 		}
-		const bool isDocked = change == DockWatch::Change::kDocked;
-		REX::INFO("{}", isDocked ? "AMARRE" : "DESAMARRE");
-		GetDirector().NoCalm();
-		if (g_story.Awake()) {
+
+	private:
+		static void Announce(Situation& a_situation)
+		{
+			GetDirector().NoCalm();
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player || !g_story.Awake()) {
+				return;
+			}
 			// Une fois dans la station, le joueur n'est plus a portee de ses haut-parleurs
 			Director::Options options;
 			options.silence = std::chrono::milliseconds(600);
 			options.maxWait = std::chrono::milliseconds(10000);
 			options.place = player->parentCell;
-			GetDirector().Request(isDocked ? docked : undocked, std::move(options));
+			GetDirector().Request(a_situation, std::move(options));
 		}
-	}
 
-	// Pour le journal seulement : CommonLibSF ne decrit pas le contenu de cet
-	// evenement. On le note brut pour savoir un jour reconnaitre le debut de la manoeuvre.
-	class DockSink final : public RE::BSTEventSink<RE::Spaceship::DockEvent>
-	{
-	public:
-		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::DockEvent& a_event, RE::BSTEventSource<RE::Spaceship::DockEvent>*) override
-		{
-			std::uint64_t data[3];
-			std::memcpy(data, reinterpret_cast<const void*>(std::addressof(a_event)), sizeof(data));
-			const auto who = [](std::uint64_t a_value) { return IsPlayerShip(reinterpret_cast<const void*>(a_value)) ? " (joueur)" : ""; };
-			REX::INFO("SIGNAL AMARRAGE : {:X}{} | {:X}{} | {:X}", data[0], who(data[0]), data[1], who(data[1]), data[2]);
-			return RE::BSEventNotifyControl::kContinue;
-		}
+		std::mutex _mutex;
+		DockWatch  _watch;
+		Situation  _docked{ "dock_done", std::chrono::seconds(30) };
+		Situation  _undocked{ "undock_done", std::chrono::seconds(30) };
 	};
 
 	template <class Event, class Sink>
@@ -665,7 +675,16 @@ namespace
 			Register<RE::Spaceship::TakeOffEvent, TakeOffSink>("decollage");
 			Register<RE::Spaceship::GravJumpEvent, GravJumpSink>("saut gravitationnel");
 			Register<RE::Spaceship::LandingEvent, LandingSink>("atterrissage");
-			Register<RE::Spaceship::DockEvent, DockSink>("amarrage");
+			static DockSink dockSink;
+			if (const auto source = RE::Spaceship::DockEvent::GetEventSource()) {
+				source->RegisterSink(&dockSink);
+				REX::INFO("Ecoute active : amarrage");
+			} else {
+				REX::ERROR("Source introuvable : amarrage");
+			}
+			if (const auto source = RE::TESLoadGameEvent::GetEventSource()) {
+				source->RegisterSink(&dockSink);
+			}
 			Register<RE::TESLoadGameEvent, LoadSink>("chargement d'une partie");
 
 			if (const auto show = RE::ShowSubtitleEvent::Event::GetEventSource()) {
@@ -676,10 +695,7 @@ namespace
 			}
 
 			if (const auto tasks = SFSE::GetTaskInterface()) {
-				tasks->AddPermanentTask([] {
-					WatchDocking();
-					GetDirector().Tick();
-				});
+				tasks->AddPermanentTask([] { GetDirector().Tick(); });
 				REX::INFO("Attente des silences active");
 			} else {
 				REX::ERROR("Interface de taches SFSE introuvable");
@@ -735,7 +751,7 @@ void Settings::Changed()
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
-	REX::INFO("S.E.L.E.N 0.8 chargee");
+	REX::INFO("S.E.L.E.N 0.8.1 chargee");
 	LoadSettings();
 	g_story.Load(SoundFolder() / L"memory.ini");
 	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());
