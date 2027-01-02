@@ -1,7 +1,7 @@
 includes("lib/commonlibsf")
 
 set_project("SELEN")
-set_version("0.8.1")
+set_version("0.8.2")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -15,7 +15,8 @@ target("SELEN")
         author = "Crowzer",
         description = "Synthetic Evolving Lattice for Experimental Navigation"
     })
-    add_files("src/**.cpp")
+    -- un seul fichier : un ancien src/menu.cpp reste dans le depot est ignore
+    add_files("src/main.cpp")
     add_headerfiles("src/**.h")
     add_includedirs("src")
     add_syslinks("winmm")

@@ -1,4 +1,4 @@
-// S.E.L.E.N 0.8.1 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N 0.8.2 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -43,6 +43,35 @@ namespace
 			return std::filesystem::path(buffer).parent_path() / L"Data" / L"SFSE" / L"Plugins" / L"SELEN";
 		}();
 		return folder;
+	}
+
+	// Relu avant chaque replique : on peut changer settings.ini sans relancer le jeu
+	void LoadSettings()
+	{
+		static std::mutex      mutex;
+		const std::scoped_lock lock{ mutex };
+
+		static bool   first = true;
+		const int     oldVolume = Settings::volume;
+		const bool    oldEnabled = Settings::enabled;
+		std::ifstream file{ SoundFolder() / L"settings.ini" };
+		if (!file && first) {
+			std::ofstream created{ SoundFolder() / L"settings.ini" };
+			created << "; volume : 0 a " << Settings::kMaxVolume << ", enabled : 0 ou 1. Modifiable pendant le jeu.\n"
+					<< "volume = " << oldVolume << "\nenabled = 1\n";
+		}
+		for (std::string line; std::getline(file, line);) {
+			int value = 0;
+			if (std::sscanf(line.c_str(), " volume = %d", &value) == 1) {
+				Settings::volume = std::clamp(value, 0, Settings::kMaxVolume);
+			} else if (std::sscanf(line.c_str(), " enabled = %d", &value) == 1) {
+				Settings::enabled = value != 0;
+			}
+		}
+		if (first || oldVolume != Settings::volume || oldEnabled != Settings::enabled) {
+			REX::INFO("Reglages : voix={} volume={}%", Settings::enabled.load(), Settings::volume.load());
+		}
+		first = false;
 	}
 
 	// PlaySound n'a pas de reglage de volume : on charge le .wav en memoire et on
@@ -269,6 +298,7 @@ namespace
 
 		void Request(Situation& a_situation, Options a_options)
 		{
+			LoadSettings();
 			if (!Settings::enabled) {
 				return;
 			}
@@ -704,63 +734,13 @@ namespace
 	}
 }
 
-namespace
-{
-	void LoadSettings()
-	{
-		std::ifstream file{ SoundFolder() / L"settings.ini" };
-		for (std::string line; std::getline(file, line);) {
-			int value = 0;
-			if (std::sscanf(line.c_str(), " volume = %d", &value) == 1) {
-				Settings::volume = std::clamp(value, 0, Settings::kMaxVolume);
-			} else if (std::sscanf(line.c_str(), " enabled = %d", &value) == 1) {
-				Settings::enabled = value != 0;
-			}
-		}
-		REX::INFO("Reglages : voix={} volume={}%", Settings::enabled.load(), Settings::volume.load());
-	}
-
-	void SaveSettings()
-	{
-		std::ofstream file{ SoundFolder() / L"settings.ini" };
-		file << "; volume : 0 a " << Settings::kMaxVolume << ", enabled : 0 ou 1\n"
-			 << "volume = " << Settings::volume.load() << "\nenabled = " << (Settings::enabled ? 1 : 0) << "\n";
-		if (!file) {
-			REX::WARN("Impossible d'enregistrer settings.ini");
-		}
-	}
-}
-
-// Attend que le curseur se pose : on n'enregistre et on ne parle qu'une fois
-void Settings::Changed()
-{
-	static std::atomic<int> latest{ 0 };
-	std::thread([mine = ++latest] {
-		std::this_thread::sleep_for(std::chrono::milliseconds(500));
-		if (mine != latest) {
-			return;
-		}
-		SaveSettings();
-		if (enabled) {
-			static Situation sample{ "landing_done", std::chrono::seconds(0) };
-			sample.Speak();
-		}
-	}).detach();
-}
-
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
-	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 128 });
-	REX::INFO("S.E.L.E.N 0.8.1 chargee");
+	SFSE::Init(a_sfse);
+	REX::INFO("S.E.L.E.N 0.8.2 chargee");
 	LoadSettings();
 	g_story.Load(SoundFolder() / L"memory.ini");
 	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());
-
-	if (a_sfse->RuntimeVersion() == SFSE::RUNTIME_SF_1_16_244) {
-		Menu::Install();
-	} else {
-		REX::WARN("Autre version du jeu : pas de page dans les parametres, reglages dans settings.ini");
-	}
 
 	const auto messaging = SFSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {
