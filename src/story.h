@@ -14,6 +14,7 @@ class Story
 {
 public:
 	static constexpr int kMemories = 3;
+	static constexpr int kCities = 4;  // New Atlantis, Akila, Neon, Cydonia
 
 	// Ce qu'elle doit dire en arrivant en orbite ou apres un saut
 	enum class Moment
@@ -33,6 +34,7 @@ public:
 			Read(line, " awake = %d", _awake);
 			Read(line, " captain = %d", _captain);
 			Read(line, " memories = %d", _memories);
+			Read(line, " cities = %d", _cities);
 			Read(line, " adaptation_from = %d", _adaptationFrom);
 			Read(line, " crew_from = %d", _crewFrom);
 			Read(line, " awakening_pause = %d", _awakeningPause);
@@ -96,6 +98,19 @@ public:
 		return _flights >= due ? _memories : -1;
 	}
 
+	[[nodiscard]] bool Visited(int a_city) const
+	{
+		const std::scoped_lock lock{ _mutex };
+		return (_cities & (1 << a_city)) != 0;
+	}
+
+	void Visit(int a_city)
+	{
+		const std::scoped_lock lock{ _mutex };
+		_cities |= 1 << a_city;
+		Save();
+	}
+
 	void Awaken() { Set(_awake, 1); }
 	void MeetCaptain() { Set(_captain, 1); }
 	void Remember(int a_memory) { Set(_memories, a_memory + 1); }
@@ -116,10 +131,11 @@ private:
 			return;
 		}
 		std::ofstream file{ _file };
-		file << "; Memoire de S.E.L.E.N. A modifier jeu ferme. Supprimer ce fichier la fait repartir de zero.\n"
+		file << "; S.E.L.E.N memory. Edit only while the game is closed. Delete this file to make her start over.\n"
 			 << "flights = " << _flights << "\nawake = " << _awake << "\ncaptain = " << _captain << "\nmemories = " << _memories
-			 << "\n\n; Vols a partir desquels elle change\nadaptation_from = " << _adaptationFrom << "\ncrew_from = " << _crewFrom
-			 << "\n\n; Secondes entre le decollage et la 2e partie de son reveil, quand les moteurs se calment\nawakening_pause = " << _awakeningPause << "\n";
+			 << "\n\n; Cities she has commented on: add 1 for New Atlantis, 2 for Akila, 4 for Neon, 8 for Cydonia\ncities = " << _cities
+			 << "\n\n; Number of flights before her personality changes\nadaptation_from = " << _adaptationFrom << "\ncrew_from = " << _crewFrom
+			 << "\n\n; Seconds between takeoff and the second part of her awakening\nawakening_pause = " << _awakeningPause << "\n";
 	}
 
 	mutable std::mutex    _mutex;
@@ -128,6 +144,7 @@ private:
 	int                   _awake{ 0 };
 	int                   _captain{ 0 };
 	int                   _memories{ 0 };
+	int                   _cities{ 0 };
 	int                   _adaptationFrom{ 11 };
 	int                   _crewFrom{ 31 };
 	int                   _awakeningPause{ 11 };

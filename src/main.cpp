@@ -1,4 +1,4 @@
-// S.E.L.E.N 0.8.2 : Synthetic Evolving Lattice for Experimental Navigation
+// S.E.L.E.N 0.8.3 : Synthetic Evolving Lattice for Experimental Navigation
 // Chaque situation a son dossier de repliques dans Data/SFSE/Plugins/SELEN.
 // Le plugin en tire une au hasard, sans reprendre la derniere jouee.
 // Avant de parler, elle attend que les PNJ autour du joueur se taisent.
@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <cstdio>
 #include <utility>
@@ -55,18 +57,27 @@ namespace
 		const int     oldVolume = Settings::volume;
 		const bool    oldEnabled = Settings::enabled;
 		std::ifstream file{ SoundFolder() / L"settings.ini" };
-		if (!file && first) {
-			std::ofstream created{ SoundFolder() / L"settings.ini" };
-			created << "; volume : 0 a " << Settings::kMaxVolume << ", enabled : 0 ou 1. Modifiable pendant le jeu.\n"
-					<< "volume = " << oldVolume << "\nenabled = 1\n";
-		}
 		for (std::string line; std::getline(file, line);) {
 			int value = 0;
 			if (std::sscanf(line.c_str(), " volume = %d", &value) == 1) {
 				Settings::volume = std::clamp(value, 0, Settings::kMaxVolume);
 			} else if (std::sscanf(line.c_str(), " enabled = %d", &value) == 1) {
 				Settings::enabled = value != 0;
+			} else if (std::sscanf(line.c_str(), " landing_delay = %d", &value) == 1) {
+				Settings::landingDelay = std::clamp(value, 0, 30);
 			}
+		}
+		if (first) {
+			// Cree le fichier s'il manque, ou remet a jour ses explications, sans toucher aux valeurs
+			file.close();
+			std::ofstream written{ SoundFolder() / L"settings.ini" };
+			written << "; S.E.L.E.N settings. You can edit and save this file while the game is running.\n"
+					<< "; Changes apply to her next line.\n\n"
+					<< "; Voice volume, from 0 to " << Settings::kMaxVolume << " (100 = original recording)\n"
+					<< "volume = " << Settings::volume.load() << "\n\n; 1 = she speaks, 0 = she stays silent\n"
+					<< "enabled = " << (Settings::enabled ? 1 : 0) << "\n\n"
+					<< "; Seconds she waits after touchdown, so the engines do not cover her voice (0 to 30)\n"
+					<< "landing_delay = " << Settings::landingDelay.load() << "\n";
 		}
 		if (first || oldVolume != Settings::volume || oldEnabled != Settings::enabled) {
 			REX::INFO("Reglages : voix={} volume={}%", Settings::enabled.load(), Settings::volume.load());
@@ -143,6 +154,15 @@ namespace
 			} catch (...) {
 				REX::ERROR("{} : erreur pendant la lecture", _folder);
 				return Result::kNotNow;
+			}
+		}
+
+		[[nodiscard]] bool HasVoice() const noexcept
+		{
+			try {
+				return !List(_folder).empty();
+			} catch (...) {
+				return false;
 			}
 		}
 
@@ -285,6 +305,8 @@ namespace
 	class Director
 	{
 	public:
+		using Choice = std::pair<Situation*, std::function<void()>>;
+
 		struct Options
 		{
 			std::chrono::milliseconds silence{ 1200 };   // calme exige avant de parler
@@ -292,6 +314,7 @@ namespace
 			std::function<void()>     after{};           // une fois dite, ou si son .wav manque
 			std::chrono::milliseconds notBefore{ 0 };    // delai minimum apres la demande
 			const void*               place{ nullptr };  // si le joueur quitte ce lieu, elle se tait
+			std::function<Choice()>   choose{};          // remplace la replique au dernier moment
 		};
 
 		void Request(Situation& a_situation) { Request(a_situation, Options{}); }
@@ -351,6 +374,7 @@ namespace
 
 			Situation*            ready = nullptr;
 			std::function<void()> after;
+			std::function<Choice()> choose;
 			{
 				const std::scoped_lock lock{ _mutex };
 				if (!_pending) {
@@ -379,9 +403,16 @@ namespace
 				if (!reason && now - _requested >= _options.notBefore && now - _lastNoise >= _options.silence) {
 					ready = std::exchange(_pending, nullptr);
 					after = std::move(_options.after);
+					choose = std::move(_options.choose);
 				} else if (now - _requested > _options.maxWait) {
 					REX::INFO("{} : abandonne", _pending->Name());
 					_pending = nullptr;
+				}
+			}
+			if (ready && choose) {
+				if (auto choice = choose(); choice.first) {
+					ready = choice.first;
+					after = std::move(choice.second);
 				}
 			}
 			if (ready) {
@@ -594,6 +625,57 @@ namespace
 		Situation _fail{ "jump_fail", std::chrono::seconds(60) };
 	};
 
+	// Ville ou se trouve le joueur, ou -1. On remonte du lieu precis vers les plus grands.
+	int CurrentCity()
+	{
+		static constexpr std::string_view names[Story::kCities]{ "CityNewAtlantis", "CityAkila", "CityNeon", "CityCydonia" };
+
+		const auto  player = RE::PlayerCharacter::GetSingleton();
+		auto*       place = player ? player->GetCurrentLocation() : nullptr;
+		std::string path;
+		for (int depth = 0; place && depth < 8; ++depth) {
+			const auto             id = place->GetFormEditorID();
+			const std::string_view name{ id ? id : "" };
+			for (int city = 0; city < Story::kCities; ++city) {
+				if (name.starts_with(names[city])) {
+					REX::INFO("Ville : {}", name);
+					return city;
+				}
+			}
+			path += std::format("{}[{:X} {}]", path.empty() ? "" : " < ", place->GetFormID(), name);
+			place = place->parentLocation.get();
+		}
+		REX::INFO("Pas une ville connue : {}", path);
+		return -1;
+	}
+
+	// Une fois pose : un mot sur la ville, toujours a la premiere visite, puis une fois sur trois
+	Director::Choice ChooseLanding()
+	{
+		static Situation first[Story::kCities]{
+			{ "city_newatlantis_first", std::chrono::seconds(0) }, { "city_akila_first", std::chrono::seconds(0) },
+			{ "city_neon_first", std::chrono::seconds(0) }, { "city_cydonia_first", std::chrono::seconds(0) }
+		};
+		static Situation again[Story::kCities]{
+			{ "city_newatlantis", std::chrono::seconds(30) }, { "city_akila", std::chrono::seconds(30) },
+			{ "city_neon", std::chrono::seconds(30) }, { "city_cydonia", std::chrono::seconds(30) }
+		};
+		static std::mt19937 random{ std::random_device{}() };
+
+		const auto city = CurrentCity();
+		if (city < 0) {
+			return {};
+		}
+		if (!g_story.Visited(city)) {
+			if (first[city].HasVoice()) {
+				return { &first[city], [city] { g_story.Visit(city); } };
+			}
+		} else if (again[city].HasVoice() && std::uniform_int_distribution<int>{ 1, 3 }(random) == 1) {
+			return { &again[city], {} };
+		}
+		return {};
+	}
+
 	// CommonLibSF ne decrit pas le contenu de cet evenement. Forme verifiee en jeu
 	// (1.16.244) : le vaisseau, puis l'etat (0 = debut, 1 = pose).
 	class LandingSink final : public RE::BSTEventSink<RE::Spaceship::LandingEvent>
@@ -614,7 +696,15 @@ namespace
 				if (data.state == 0) {
 					Usual(_start);
 				} else if (data.state == 1) {
-					Usual(_done);
+					GetDirector().NoCalm();
+					if (g_story.Awake()) {
+						// Les moteurs tournent encore au contact du sol : ils la couvriraient
+						Director::Options options;
+						options.notBefore = std::chrono::seconds(Settings::landingDelay.load());
+						options.maxWait = options.notBefore + std::chrono::milliseconds(14000);
+						options.choose = &ChooseLanding;
+						GetDirector().Request(_done, std::move(options));
+					}
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -737,7 +827,7 @@ namespace
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
 	SFSE::Init(a_sfse);
-	REX::INFO("S.E.L.E.N 0.8.2 chargee");
+	REX::INFO("S.E.L.E.N 0.8.3 chargee");
 	LoadSettings();
 	g_story.Load(SoundFolder() / L"memory.ini");
 	REX::INFO("Memoire : {} vols, caractere : {}, eveillee : {}", g_story.Flights(), g_story.Stage(), g_story.Awake());

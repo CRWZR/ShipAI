@@ -10,4 +10,5 @@ namespace Settings
 
 	inline std::atomic<int>  volume{ 70 };
 	inline std::atomic<bool> enabled{ true };
+	inline std::atomic<int>  landingDelay{ 6 };  // secondes entre le contact et sa replique
 }
